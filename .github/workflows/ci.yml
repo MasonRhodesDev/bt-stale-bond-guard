@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: py_compile + ruff
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed python python-gobject ruff
+      - uses: actions/checkout@v4
+      - run: python -m py_compile bt-stale-bond-guard
+      - run: ruff check --select E,F,W --line-length 120 bt-stale-bond-guard
+      - run: python bt-stale-bond-guard --help

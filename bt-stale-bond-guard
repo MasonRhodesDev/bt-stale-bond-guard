@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""bt-stale-bond-guard — drop BlueZ bonds the peer no longer holds, then
+re-pair automatically when the peer's sync button is pressed.
+
+The problem
+-----------
+A bonded LE device (Xbox controller, BLE mouse/keyboard, ...) whose side of
+the bond was wiped — pair button held, paired to another host — keeps
+reconnecting every ~2 s. bluetoothd starts encryption with its stored LTK,
+the peer answers "PIN or Key Missing", bluetoothd disconnects, forever.
+The journal fills with `hog-lib.c ... unlikely error`, Steam sees a
+controller flapping, and nothing recovers until someone runs
+`bluetoothctl remove` and re-pairs by hand. `JustWorksRepairing=always`
+does not help: the peer never sends a pairing request, it just rejects
+the key. Windows and Android quietly drop the stale bond; BlueZ doesn't.
+
+What this does
+--------------
+1. Watches org.bluez.Device1 property changes on the system bus.
+2. A *Paired* device that goes Connected→Disconnected within MAX_UP seconds,
+   FLAPS times inside WINDOW seconds, without ServicesResolved ever turning
+   true, has a stale bond → Adapter1.RemoveDevice(), desktop notification.
+3. Remembers the address and keeps discovery running for REPAIR_FOR
+   seconds. When the address advertises again (user pressed sync), it
+   Pair()s with its own NoInputNoOutput agent, sets Trusted, Connect()s.
+
+Runs unprivileged as a systemd user service; needs only python-gobject.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+import gi
+
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+BLUEZ = "org.bluez"
+DEV = "org.bluez.Device1"
+ADAPTER = "org.bluez.Adapter1"
+PROPS = "org.freedesktop.DBus.Properties"
+AGENT_PATH = "/io/github/masonrhodesdev/bt_stale_bond_guard/agent"
+
+AGENT_XML = """
+<node>
+  <interface name="org.bluez.Agent1">
+    <method name="Release"/>
+    <method name="RequestPinCode"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+    <method name="DisplayPinCode"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="RequestPasskey"><arg type="o" direction="in"/><arg type="u" direction="out"/></method>
+    <method name="DisplayPasskey"><arg type="o" direction="in"/><arg type="u" direction="in"/><arg type="q" direction="in"/></method>
+    <method name="RequestConfirmation"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+    <method name="RequestAuthorization"><arg type="o" direction="in"/></method>
+    <method name="AuthorizeService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="Cancel"/>
+  </interface>
+</node>
+"""
+
+
+def env_num(name, default, cast):
+    return cast(os.environ.get(name, default))
+
+
+parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog="Every option can also be set via BT_GUARD_<OPTION> in the environment.")
+parser.add_argument("--flaps", type=int, default=env_num("BT_GUARD_FLAPS", 5, int),
+                    help="short connect/disconnect cycles before the bond is dropped (default 5)")
+parser.add_argument("--window", type=float, default=env_num("BT_GUARD_WINDOW", 30, float),
+                    help="seconds within which the cycles must occur (default 30)")
+parser.add_argument("--max-up", type=float, default=env_num("BT_GUARD_MAX_UP", 3, float),
+                    help="a connection alive longer than this is real, resets the counter (default 3)")
+parser.add_argument("--repair-for", type=float, default=env_num("BT_GUARD_REPAIR_FOR", 600, float),
+                    help="seconds to keep discovery on waiting for the sync button (default 600)")
+parser.add_argument("--no-repair", action="store_true", default=os.environ.get("BT_GUARD_NO_REPAIR") == "1",
+                    help="only drop stale bonds; do not auto-pair afterwards")
+parser.add_argument("--no-notify", action="store_true", default=os.environ.get("BT_GUARD_NO_NOTIFY") == "1",
+                    help="do not send desktop notifications")
+parser.add_argument("-n", "--dry-run", action="store_true", help="log what would happen, change nothing")
+parser.add_argument("-v", "--verbose", action="store_true", help="log every connect/disconnect")
+args = parser.parse_args()
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+state = {}    # device path -> {"up": ts|None, "resolved": bool, "flaps": [ts, ...]}
+pending = {}  # address -> {"name": str, "adapter": path, "until": ts, "busy": bool}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def debug(msg):
+    if args.verbose:
+        log(msg)
+
+
+def call(path, iface, method, params=None, timeout=30000):
+    return bus.call_sync(BLUEZ, path, iface, method, params, None,
+                         Gio.DBusCallFlags.NONE, timeout, None)
+
+
+def get_prop(path, prop):
+    try:
+        return call(path, PROPS, "Get", GLib.Variant("(ss)", (DEV, prop)), 2000).unpack()[0]
+    except GLib.Error:
+        return None
+
+
+def notify(title, body):
+    if args.no_notify:
+        return
+    try:
+        subprocess.Popen(["notify-send", "-a", "Bluetooth", "-i", "bluetooth", title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+# --- pairing agent (JustWorks: accept everything) -------------------------
+
+def agent_method(conn, sender, path, iface, method, params, invocation):
+    debug(f"agent: {method} {params.unpack() if params else ''}")
+    if method == "RequestPinCode":
+        invocation.return_value(GLib.Variant("(s)", ("0000",)))
+    elif method == "RequestPasskey":
+        invocation.return_value(GLib.Variant("(u)", (0,)))
+    else:
+        invocation.return_value(None)
+
+
+def register_agent():
+    node = Gio.DBusNodeInfo.new_for_xml(AGENT_XML)
+    reg = getattr(bus, "register_object_with_closures2", None) or bus.register_object
+    reg(AGENT_PATH, node.interfaces[0], agent_method, None, None)
+    try:
+        call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent",
+             GLib.Variant("(os)", (AGENT_PATH, "NoInputNoOutput")), 5000)
+        debug("registered NoInputNoOutput agent (not default — only used for our own Pair() calls)")
+    except GLib.Error as e:
+        log(f"agent registration failed ({e}); pairing will rely on the session's default agent")
+
+
+# --- stale-bond detection ---------------------------------------------------
+
+def set_discovery(adapter, on):
+    if args.dry_run:
+        return
+    try:
+        call(adapter, ADAPTER, "StartDiscovery" if on else "StopDiscovery", None, 5000)
+    except GLib.Error as e:
+        if "InProgress" not in str(e) and "NotReady" not in str(e) and "Failed" not in str(e):
+            log(f"discovery {'on' if on else 'off'} failed: {e}")
+
+
+def remove_device(path):
+    name = get_prop(path, "Name") or "?"
+    addr = get_prop(path, "Address") or path.rsplit("/", 1)[-1]
+    adapter = get_prop(path, "Adapter")
+    why = f"peer rejected our key {args.flaps}x in {args.window:.0f}s"
+    state.pop(path, None)
+    if args.dry_run:
+        log(f"[dry-run] would remove stale bond: {name} ({addr}) — {why}")
+        return
+    try:
+        call(adapter, ADAPTER, "RemoveDevice", GLib.Variant("(o)", (path,)), 5000)
+    except GLib.Error as e:
+        log(f"RemoveDevice failed for {name} ({addr}): {e}")
+        return
+    log(f"removed stale bond: {name} ({addr}) — {why}")
+    if args.no_repair:
+        notify(f"Removed stale pairing: {name}",
+               f"{addr} kept rejecting the stored key. Pair it again from your Bluetooth settings.")
+        return
+    notify(f"Removed stale pairing: {name}",
+           f"{addr} kept rejecting the stored key. Press its sync button to re-pair automatically.")
+    pending[addr] = {"name": name, "adapter": adapter,
+                     "until": time.monotonic() + args.repair_for, "busy": False}
+    set_discovery(adapter, True)
+    GLib.timeout_add_seconds(int(args.repair_for) + 1, expire_pending, addr)
+
+
+def expire_pending(addr):
+    p = pending.get(addr)
+    if p and time.monotonic() >= p["until"] and not p["busy"]:
+        pending.pop(addr, None)
+        log(f"gave up waiting for {p['name']} ({addr}) to re-appear")
+        if not pending:
+            set_discovery(p["adapter"], False)
+    return False
+
+
+def on_props(conn, sender, path, iface, signal, params):
+    interface, changed, _inv = params.unpack()
+    if interface != DEV:
+        return
+    st = state.setdefault(path, {"up": None, "resolved": False, "flaps": []})
+    now = time.monotonic()
+    if changed.get("ServicesResolved"):
+        st["resolved"] = True
+    if "Connected" not in changed:
+        return
+    if changed["Connected"]:
+        debug(f"connected    {path.rsplit('/', 1)[-1]}")
+        st["up"], st["resolved"] = now, False
+        return
+    up = st["up"]
+    st["up"] = None
+    if up is None or st["resolved"] or now - up > args.max_up:
+        debug(f"disconnected {path.rsplit('/', 1)[-1]} (normal)")
+        st["flaps"].clear()
+        return
+    st["flaps"] = [t for t in st["flaps"] if now - t < args.window] + [now]
+    debug(f"disconnected {path.rsplit('/', 1)[-1]} after {now - up:.2f}s, "
+          f"short cycle {len(st['flaps'])}/{args.flaps}")
+    if len(st["flaps"]) < args.flaps:
+        return
+    if not get_prop(path, "Paired"):
+        st["flaps"].clear()
+        return
+    remove_device(path)
+
+
+# --- automatic re-pair --------------------------------------------------------
+
+def repair(path, addr):
+    p = pending[addr]
+    p["busy"] = True
+    log(f"{p['name']} ({addr}) is advertising again — pairing")
+    try:
+        call(path, DEV, "Pair", None, 60000)
+        call(path, PROPS, "Set", GLib.Variant("(ssv)", (DEV, "Trusted", GLib.Variant("b", True))), 5000)
+        try:
+            call(path, DEV, "Connect", None, 30000)
+        except GLib.Error as e:
+            if "AlreadyConnected" not in str(e):
+                log(f"connect after pair: {e}")
+        log(f"re-paired {p['name']} ({addr})")
+        notify(f"Re-paired: {p['name']}", f"{addr} is connected.")
+        pending.pop(addr, None)
+        if not pending:
+            set_discovery(p["adapter"], False)
+    except GLib.Error as e:
+        log(f"pair failed for {p['name']} ({addr}): {e} — will retry when it advertises again")
+        p["busy"] = False
+    return False
+
+
+def on_ifaces_added(conn, sender, path, iface, signal, params):
+    obj, ifaces = params.unpack()
+    dev = ifaces.get(DEV)
+    if not dev:
+        return
+    addr = dev.get("Address")
+    if addr in pending and not pending[addr]["busy"]:
+        GLib.idle_add(repair, obj, addr)
+
+
+def main():
+    if not args.dry_run and not args.no_repair:
+        register_agent()
+    bus.signal_subscribe(BLUEZ, PROPS, "PropertiesChanged", None, None,
+                         Gio.DBusSignalFlags.NONE, on_props)
+    bus.signal_subscribe(BLUEZ, "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
+                         "/", None, Gio.DBusSignalFlags.NONE, on_ifaces_added)
+    log(f"watching for stale bonds ({args.flaps} short connects within {args.window:.0f}s"
+        f"{', dry-run' if args.dry_run else ''}{', no auto-repair' if args.no_repair else ''})")
+    try:
+        GLib.MainLoop().run()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

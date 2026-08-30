@@ -1,0 +1,16 @@
+name: Package
+
+# Arch only (BlueZ userspace fix; no RPM/COPR target for now).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arch:
+    uses: MasonRhodesDev/packaging-workflows/.github/workflows/arch-package.yml@v1

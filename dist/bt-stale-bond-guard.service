@@ -1,0 +1,15 @@
+[Unit]
+Description=Drop stale Bluetooth LE bonds and re-pair on sync button
+Documentation=https://github.com/MasonRhodesDev/bt-stale-bond-guard
+After=dbus.socket
+
+[Service]
+ExecStart=/usr/bin/bt-stale-bond-guard
+# Override options with: systemctl --user edit bt-stale-bond-guard
+#   [Service]
+#   Environment=BT_GUARD_FLAPS=8
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
