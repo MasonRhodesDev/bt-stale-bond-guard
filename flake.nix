@@ -117,7 +117,10 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.bt-stale-bond-guard ];
-          packages = [ pkgs.ruff ];
+          packages = [
+            pkgs.libnotify
+            pkgs.ruff
+          ];
         };
       });
 
