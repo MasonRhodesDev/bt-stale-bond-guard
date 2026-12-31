@@ -59,6 +59,30 @@ sudo pacman -S bt-stale-bond-guard
 systemctl --user enable --now bt-stale-bond-guard
 ```
 
+Nix, on x86_64-linux and aarch64-linux. The repo is a flake:
+
+```sh
+nix build github:MasonRhodesDev/bt-stale-bond-guard
+nix profile install github:MasonRhodesDev/bt-stale-bond-guard
+```
+
+After `nix profile install`, enable the unit from the profile:
+
+```sh
+systemctl --user link ~/.nix-profile/lib/systemd/user/bt-stale-bond-guard.service
+systemctl --user enable --now bt-stale-bond-guard
+```
+
+On NixOS, add the flake as the input `bt-stale-bond-guard`, then add this to
+the configuration, where `package` is
+`inputs.bt-stale-bond-guard.packages.${system}.default` or
+`pkgs.bt-stale-bond-guard` from `overlays.default`:
+
+```nix
+systemd.packages = [ package ];
+systemd.user.targets.default.wants = [ "bt-stale-bond-guard.service" ];
+```
+
 Anywhere else: copy `bt-stale-bond-guard` to `/usr/bin` (or `~/.local/bin`
 and adjust `ExecStart`), `dist/bt-stale-bond-guard.service` to
 `~/.config/systemd/user/`, then enable it.
