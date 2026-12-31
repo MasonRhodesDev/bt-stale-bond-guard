@@ -66,15 +66,35 @@ nix build github:MasonRhodesDev/bt-stale-bond-guard
 nix profile install github:MasonRhodesDev/bt-stale-bond-guard
 ```
 
-After `nix profile install`, enable the unit from the profile:
+Newer Nix versions call the second command `nix profile add` and print a
+warning for `install`. Both work.
+
+After the install, link the unit from the profile and enable it. If Nix uses
+XDG base directories, the profile is `~/.local/state/nix/profile` instead of
+`~/.nix-profile`.
 
 ```sh
-systemctl --user link ~/.nix-profile/lib/systemd/user/bt-stale-bond-guard.service
+mkdir -p ~/.config/systemd/user
+ln -s ~/.nix-profile/lib/systemd/user/bt-stale-bond-guard.service ~/.config/systemd/user/
 systemctl --user enable --now bt-stale-bond-guard
 ```
 
-The unit follows the profile. After an update, run
-`systemctl --user daemon-reload` and `systemctl --user restart bt-stale-bond-guard`.
+`enable` reloads systemd, so no separate `daemon-reload` is needed here.
+
+The unit follows the profile. To update:
+
+```sh
+nix profile upgrade bt-stale-bond-guard
+systemctl --user daemon-reload
+systemctl --user restart bt-stale-bond-guard
+```
+
+To remove, disable the unit before you remove the package:
+
+```sh
+systemctl --user disable --now bt-stale-bond-guard
+nix profile remove bt-stale-bond-guard
+```
 
 On NixOS, add the flake as the input `bt-stale-bond-guard`, then add this to
 the configuration, where `package` is
