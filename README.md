@@ -73,6 +73,9 @@ systemctl --user link ~/.nix-profile/lib/systemd/user/bt-stale-bond-guard.servic
 systemctl --user enable --now bt-stale-bond-guard
 ```
 
+The unit follows the profile. After an update, run
+`systemctl --user daemon-reload` and `systemctl --user restart bt-stale-bond-guard`.
+
 On NixOS, add the flake as the input `bt-stale-bond-guard`, then add this to
 the configuration, where `package` is
 `inputs.bt-stale-bond-guard.packages.${system}.default` or
