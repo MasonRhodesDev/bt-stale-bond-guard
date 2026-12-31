@@ -59,6 +59,53 @@ sudo pacman -S bt-stale-bond-guard
 systemctl --user enable --now bt-stale-bond-guard
 ```
 
+Nix, on x86_64-linux and aarch64-linux. The repo is a flake:
+
+```sh
+nix build github:MasonRhodesDev/bt-stale-bond-guard
+nix profile install github:MasonRhodesDev/bt-stale-bond-guard
+```
+
+Newer Nix versions call the second command `nix profile add` and print a
+warning for `install`. Both work.
+
+After the install, link the unit from the profile and enable it. If Nix uses
+XDG base directories, the profile is `~/.local/state/nix/profile` instead of
+`~/.nix-profile`.
+
+```sh
+mkdir -p ~/.config/systemd/user
+ln -s ~/.nix-profile/lib/systemd/user/bt-stale-bond-guard.service ~/.config/systemd/user/
+systemctl --user enable --now bt-stale-bond-guard
+```
+
+`enable` reloads systemd, so no separate `daemon-reload` is needed here.
+
+The unit follows the profile. To update:
+
+```sh
+nix profile upgrade bt-stale-bond-guard
+systemctl --user daemon-reload
+systemctl --user restart bt-stale-bond-guard
+```
+
+To remove, disable the unit before you remove the package:
+
+```sh
+systemctl --user disable --now bt-stale-bond-guard
+nix profile remove bt-stale-bond-guard
+```
+
+On NixOS, add the flake as the input `bt-stale-bond-guard`, then add this to
+the configuration, where `package` is
+`inputs.bt-stale-bond-guard.packages.${system}.default` or
+`pkgs.bt-stale-bond-guard` from `overlays.default`:
+
+```nix
+systemd.packages = [ package ];
+systemd.user.targets.default.wants = [ "bt-stale-bond-guard.service" ];
+```
+
 Anywhere else: copy `bt-stale-bond-guard` to `/usr/bin` (or `~/.local/bin`
 and adjust `ExecStart`), `dist/bt-stale-bond-guard.service` to
 `~/.config/systemd/user/`, then enable it.

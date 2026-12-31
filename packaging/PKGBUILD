@@ -12,6 +12,7 @@ pkgdesc="Drop BlueZ LE bonds the peer no longer holds and re-pair on its sync bu
 arch=(any)
 url="https://github.com/MasonRhodesDev/bt-stale-bond-guard"
 license=(MIT)
+options=('!debug')
 depends=(python python-gobject bluez)
 optdepends=('libnotify: desktop notifications')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
